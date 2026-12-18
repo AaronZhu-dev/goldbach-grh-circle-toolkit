@@ -26,13 +26,12 @@ import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIT_REL = Path("docs") / "literature"
 
 _LATEX_CMD_RE = re.compile(r"\\[A-Za-z]+|[{}$^_]")
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
 _ARXIV_PREFIX_RE = re.compile(r"^(?:https?://(?:export\.)?arxiv\.org/(?:abs|pdf|html|e-print)/|arxiv:)", re.IGNORECASE)
 _ARXIV_VER_RE = re.compile(r"(v\d+)(?:\.pdf)?$", re.IGNORECASE)
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:)", re.IGNORECASE)
@@ -91,9 +90,19 @@ def strip_accents(text: str) -> str:
 
 
 def normalize_doi(raw: object) -> str | None:
+    """Normalize a resolver/prefix without discarding opaque suffix punctuation."""
     if not isinstance(raw, str) or not raw.strip():
         return None
-    cleaned = _DOI_PREFIX_RE.sub("", raw.strip()).strip().rstrip("/").lower()
+    value = raw.strip()
+    if value.lower().startswith(("http://", "https://")):
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            return None
+        if parsed.hostname not in {"doi.org", "dx.doi.org"}:
+            return None
+        value = unquote(parsed.path).lstrip("/")
+    cleaned = _DOI_PREFIX_RE.sub("", value).strip().lower()
     return cleaned or None
 
 
@@ -148,7 +157,8 @@ def normalize_url(raw: object) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     try:
-        parsed = urlparse(raw.strip())
+        # Keep semicolon path parameters as part of the resource identity.
+        parsed = urlsplit(raw.strip())
     except ValueError:
         return None
     if not parsed.netloc:
@@ -157,7 +167,7 @@ def normalize_url(raw: object) -> str | None:
     if host.startswith("www."):
         host = host[4:]
     path = parsed.path.rstrip("/")
-    kept_q = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=False) if k.lower() not in TRACKING_PARAMS]
+    kept_q = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() not in TRACKING_PARAMS]
     query = urlencode(sorted(kept_q))
     return f"{host}{path}" + (f"?{query}" if query else "")
 
@@ -179,7 +189,8 @@ def normalize_author_surname(raw: object, translit_map: dict[str, str]) -> str:
     low = s.casefold()
     if low in translit_map:
         return translit_map[low]
-    folded = _NON_ALNUM_RE.sub(" ", strip_accents(low)).strip()
+    folded = "".join(ch if ch.isalnum() or ch.isspace() else " "
+                     for ch in strip_accents(low)).strip()
     if folded in translit_map:
         return translit_map[folded]
     # Handle "Surname, Given" vs "Given Surname"
@@ -191,7 +202,7 @@ def normalize_author_surname(raw: object, translit_map: dict[str, str]) -> str:
     s_low = surname_raw.casefold()
     if s_low in translit_map:
         return translit_map[s_low]
-    s_folded = _NON_ALNUM_RE.sub("", strip_accents(s_low))
+    s_folded = "".join(ch for ch in strip_accents(s_low) if ch.isalnum())
     return translit_map.get(s_folded, s_folded)
 
 
@@ -295,14 +306,16 @@ def _parse_embedded_arxiv_version(raw: str) -> tuple[str, int] | None:
 def _validate_iso_date(raw: str | None, label: str) -> str | None:
     if raw is None:
         return None
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid {label} {raw!r}: expected YYYY-MM-DD")
     cleaned = raw.strip()
     if not cleaned:
         return None
     try:
-        dt.date.fromisoformat(cleaned)
+        parsed = dt.date.fromisoformat(cleaned)
     except ValueError as exc:
         raise ValueError(f"invalid {label} {raw!r}: expected YYYY-MM-DD") from exc
-    if len(cleaned) != 10:
+    if parsed.isoformat() != cleaned:
         raise ValueError(f"invalid {label} {raw!r}: expected YYYY-MM-DD")
     return cleaned
 
@@ -456,11 +469,13 @@ class DedupIndex:
         authors = cand.get("authors") if isinstance(cand.get("authors"), list) else []
         cand_surname = normalize_author_surname(authors[0], self.translit) if authors else ""
         cand_year = cand.get("year") if isinstance(cand.get("year"), int) else None
-        cand_title = normalize_title(cand.get("title") or "")
+        cand_titles = [normalize_title(t) for t in
+                       [cand.get("title") or ""] + list(cand.get("title_alt") or [])]
+        cand_titles = [t for t in cand_titles if t]
 
         best_sim = 0.0
         best_hit: dict[str, Any] | None = None
-        if cand_title:
+        if cand_titles:
             for existing in self.records:
                 if cand_year is not None and existing["year"] is not None:
                     if abs(cand_year - existing["year"]) > 3:
@@ -471,7 +486,7 @@ class DedupIndex:
                     or cand_surname == existing["first_surname"]
                 )
                 for etitle in existing["norm_titles"]:
-                    sim = trigram_cosine(cand_title, etitle)
+                    sim = max(trigram_cosine(title, etitle) for title in cand_titles)
                     if not author_compatible:
                         # Require stricter title match if first-author surname differs
                         sim *= 0.85
@@ -526,19 +541,31 @@ def check_query_ledger(
         for jf in sorted(q_dir.glob("*.json")):
             try:
                 batch = json.loads(jf.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                print(f"warning: skipping unreadable query-ledger shard {jf}: {exc}", file=sys.stderr)
                 continue
-            for item in batch.get("queries", []):
+            if not isinstance(batch, dict) or not isinstance(batch.get("queries"), list):
+                print(f"warning: skipping malformed query-ledger shard {jf}: "
+                      "expected an object with a queries list", file=sys.stderr)
+                continue
+            for index, item in enumerate(batch["queries"]):
                 if not isinstance(item, dict):
                     continue
                 if str(item.get("source", "")).casefold() != source.casefold():
                     continue
                 if " ".join(str(item.get("query", "")).casefold().split()) != norm_q:
                     continue
-                prior_from = str(item.get("date_from") or "").strip()
-                prior_to = str(item.get("date_to") or "").strip()
+                try:
+                    prior_from = _validate_iso_date(item.get("date_from"), "date_from") or ""
+                    prior_to = _validate_iso_date(item.get("date_to"), "date_to") or ""
+                    if prior_from and prior_to and prior_from > prior_to:
+                        raise ValueError("inverted historical date window")
+                except ValueError as exc:
+                    print(f"warning: skipping query-ledger window {jf} [{index}]: {exc}", file=sys.stderr)
+                    continue
+                exhausted = item.get("exhausted") is True
                 covered = bool(
-                    item.get("exhausted")
+                    exhausted
                     and _window_contains(prior_from, prior_to, req_from, req_to)
                 )
                 overlaps.append(
@@ -546,7 +573,7 @@ def check_query_ledger(
                         "batch_id": batch.get("batch_id", jf.stem),
                         "date_from": prior_from,
                         "date_to": prior_to,
-                        "exhausted": bool(item.get("exhausted")),
+                        "exhausted": exhausted,
                         "fully_covers_requested_window": covered,
                     }
                 )

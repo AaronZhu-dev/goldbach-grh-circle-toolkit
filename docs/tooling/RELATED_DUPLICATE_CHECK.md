@@ -18,7 +18,7 @@ This check runs `related` on every pull request and adds a signal for the shape 
 1. **G4 (static, about 2 seconds).** `lemma_index.duplicate_check` takes every public theorem that the pull request adds to `lean/GoldbachCircleToolkit/` or `lean/TwistedPrimeSumGRH/`, or whose statement it changes. For each one it lists the 3 closest theorems already on the base branch, outside the theorem's own module and outside `Examples`.
    - A theorem is **flagged** when its closest theorem scores 0.45 or more.
    - The 5 highest-scoring flags each add a warning `[RELATED_EXISTING:0.68] path:line `new` may restate `old``. Further flags add one line with their count, so a large kit does not bury the other warnings.
-   - The job summary ends with a table of all flagged theorems, with their 3 neighbours and permalinks. Lean-confirmed theorems come first, then the rest by score. The theorems below the cutoff follow in a collapsed list.
+   - The job summary ends with a table of all flagged theorems, with their 3 neighbours and permalinks. Lean-confirmed theorems come first, then the rest by score. The theorems below the cutoff follow in a collapsed list, each with its closest theorem and up to 4 more that score 0.25 or more, for a reviewer who looks for related kits by hand.
 2. **G5 (only when Lean runs, after every G5 check has passed).** Up to 6 flagged pairs, where both modules are in `GoldbachCircleToolkit`, go to Lean in G5's own build directory. Each pair gets four attempts, each a separate `example : type_of% @New := by …` with `maxHeartbeats 200000`:
    - `exact @Old`;
    - `simpa using @Old`;
@@ -32,26 +32,28 @@ This check runs `related` on every pull request and adds a signal for the shape 
 
 ## The score
 
-The concept score is the one `related` already computes (see [`../LEMMA_INDEX.md`](../LEMMA_INDEX.md#how-the-score-works)): a weighted Jaccard overlap of the constants two statements use, with project definitions unfolded and name words mixed in. This change adds **fingerprints** of a statement's shape:
+The concept score is the one `related` already computes (see [`../LEMMA_INDEX.md`](LEMMA_INDEX.md#how-the-score-works)): a weighted Jaccard overlap of the constants two statements use, with project definitions unfolded and name words mixed in. This change adds **fingerprints** of a statement's shape:
 
 - **Normalization.**
   - Variables and the project's own definitions become `_`, and a project function applied to arguments is a single `_`.
-  - Mathlib names keep their last component.
+  - Mathlib names keep their last component; `conj` and `starRingEnd` are `star` (also in the concept score).
   - Casts and type ascriptions are dropped, as are the binders of `∀`, `∃`, `∑` and `∏`.
   - Integrals keep their interval, and numerals are kept everywhere.
 - **Pieces.** Each piece is the normalized token string of:
   - the whole conclusion (`C:`);
   - each conjunct, when there are several (`R:`);
   - each side of a relation (`S:`);
-  - each hypothesis (`H:`; data binders such as `Fin 4 → ℤ` are skipped).
+  - each hypothesis (`H:`; data binders such as `Fin 4 → ℤ` are skipped);
+  - the whole conclusion again, with the arguments of a project function kept when they are more than one token (`A:`). It is added only when it differs from `C:`.
 
   A piece needs 3 tokens besides `_` and brackets, and at least one of them must be more than a relation, connective or arithmetic sign. So `_ ≤ _ ∧ _ ≤ _` is not a piece.
 - **Examples:**
   - `zeroShiftCount (Finset.Icc 1 L) = 2 * L ^ 2 - L` and `(dyadicQuadDiag L).card = 2 * L ^ 2 - L` share `S:2 * _ ^ 2 - _`;
   - `(P.card : ℝ)/((d : ℝ)-1)` and `(P.card : ℝ) / ((d - 1 : ℕ) : ℝ)` share `S:_.card / ( _ - 1 )`;
-  - `(∫ x in (0:ℝ)..1, mode h x) = if h = 0 then 1 else 0` and `(∫ t : ℝ in (0:ℝ)..1, eChar ((k:ℝ) * t)) = if k = 0 then 1 else 0` have the same pieces.
+  - `(∫ x in (0:ℝ)..1, mode h x) = if h = 0 then 1 else 0` and `(∫ t : ℝ in (0:ℝ)..1, eChar ((k:ℝ) * t)) = if k = 0 then 1 else 0` have the same `C:`, `S:` pieces;
+  - `weightedExpSum s w (1 - t) = star (weightedExpSum s w t)` (#353) and `realWeightedFourierSum w n (1 - t) = conj (realWeightedFourierSum w n t)` share `A:_ ( 1 - _ ) = star _`. Their `C:` piece, `_ = star _`, is too short to count, so without `A:` a symmetry identity (`f (1 - t)`, `f (-x)`, `f (p - a)`) has no shape at all.
 - **Credit.** A piece shared with a candidate is worth:
-  - its role (1 for conclusion pieces, 0.5 for a hypothesis);
+  - its role (1 for conclusion pieces, `A:` included, 0.5 for a hypothesis);
   - times `min(1, 3 / n)`, where n is the number of indexed theorems that have the piece;
   - times `min(1, size / 6)`, so `‖ _ ‖ ≤ 1` counts less than `2 * _ ^ 2 - _`.
 
@@ -102,6 +104,25 @@ The rank-1 hit for `integral_mode` is `mode_integral_unit` (0.81), another copy 
 
 **Cost.** Building the base index and checking the four kits of #291, #294, #296 and #299 (58 new theorems) takes about 2 seconds.
 
+### Symmetry identities and `conj` (after #353)
+
+G4 missed one of #353's overlaps (first commit cc9d453, against 2d2cae2): `weightedExpSum_reflect` restates the reflection identities of `CenteredBilinearReflectionKit`, but it writes `star` where they write `conj`, and its only shape was too short to count. Two changes fix it: the `conj`/`starRingEnd` → `star` alias and the `A:` piece. Rank and score of the main-side results:
+
+| main-side result | before | alias only | alias and `A:` |
+|---|---|---|---|
+| `realWeightedFourierSum_reflect` | 7, 0.28 | 3, 0.42 | 1, 0.62 |
+| `arcBandIntegrand_reflect` | 57, 0.20 | 10, 0.29 | 2, 0.53 |
+| `arcReflectPhase_reflect` | 3, 0.30 | 1, 0.48 | 3, 0.48 |
+
+The `A:` piece alone changes nothing here, because `conj` and `star` differ without the alias. On the benchmarks above:
+
+- **Positives:** unchanged, the same 12 ranks and scores.
+- **Negatives:** #178 goes from 2 to 3 flagged; `norm_blaschkeFactor_center` moves from 0.43 to 0.45. #184 and #185 are unchanged.
+- **Noise on main at 0.45:** 495 → 496 of 1,831 (27%).
+- **The four kits merged after #313** (#295, #299, #300, #303): still 53 of 107 flagged. The collapsed list grows from 54 entries (one per theorem below the cutoff) to 180.
+
+Two other misses of the same week stay out of reach. #353's Markov-type count (`card ≤ ∑ f^k / V^k` against `2 · card · V^2 ≤ ∑ F^2`) differs in shape, and its main-side result ranks 8th at best. #357 specialises general theorems of `WeightedCovarianceKit` to unit weights in ℝ, and follows from them only through two of the kit's identities (see Limits).
+
 ## Lean confirmation, measured
 
 **Setup.** Main fe0e5ac plus the four kits of #291, #294, #296 and #299 (first commits; #294 at 5034b21), as one pull request. `ci_pr_gate.evaluate_pr_trees` ran with CI's Lean 4.36.0 + Mathlib workspace, in a sandbox without network.
@@ -121,6 +142,47 @@ G4 flagged 30 of the 58 new theorems, and the 6 best pairs went to Lean:
 
 **What it means.** Lean confirms near-verbatim restatements cheaply: #299's `integral_mode` is `mode_integral_unit` up to unfolding definitions. Restatements in another form need a real proof, for example #291's Plancherel identities in new notation, or #294's two definitions of one count. So the table is the main signal, and the Lean column is extra evidence when it fills.
 
+## G4's near-duplicate block (JEV)
+
+The related-results check above only warns. G4's older text check, the JEV cosine of token n-grams, also blocks, but only in one case: one public theorem whose statement is nearly the same as a theorem on main.
+
+**The rule.**
+- G4 adds the problem `[NEAR_DUPLICATE_THEOREM:0.96]` when a public theorem scores `NEAR_DUP_BLOCK` = 0.90 or more against a theorem on main. The score is the same JEV score as the `[JEV_NEAR_DUPLICATE]` warning at 0.80.
+- It applies to every theorem in a module the pull request adds, and to the theorems a changed module adds or whose statement it changes. A theorem already on main is not blamed on the pull request that touches its module.
+- **Escape for intended overlaps.** If the new theorem's docstring names the theorem on main, the problem becomes a warning, `[NEAR_DUPLICATE_NAMED:0.96]`. This covers a wrapper, a specialisation or a generalisation. The name must be one of:
+  - a dotted name of at least two parts (`Red2Tools.minFac_pow_cardFactors_le`);
+  - the full name;
+  - the kit file and short name (`Red2SwitchingAndAnalyticToolsKit.minFac_pow_cardFactors_le`).
+
+  A bare short name does not count, because a restatement often reuses the short name itself.
+- Before this rule, the only block was `[REDUNDANT_MODULE_CLONE]`: a new module with at least 2 public theorems, at least 60% of them scoring 0.92 or more. It never fired on a merged pull request. #437 shows why: 1 of its 4 theorems, `minFac_pow_cardFactors_le`, restates `Red2Tools.minFac_pow_cardFactors_le` (main's version needs only `0 < n`). G4 warned `[JEV_NEAR_DUPLICATE:0.96]`, and the pull request merged. The replay below gives 0.965 against main just before the merge.
+
+**Calibration (2026-12-09).** The scoring was replayed over every merged commit on main that changes a toolkit module, up to #437 (45ed4f0). That is 171 commits and 3262 new or statement-changed public theorems. For each commit the corpus is built as G4 builds it: the public theorems of its parent, minus the modules it changes. The current code scores every commit, so this includes commits from before the gate existed. Each pair at 0.80 or more was then labelled by reading both statements:
+
+| `NEAR_DUP_BLOCK` | theorems blocked | in commits | restatements | not restatements |
+| :--- | ---: | ---: | ---: | ---: |
+| 0.95 | 10 | 8 | 7 | 3 |
+| 0.93 | 11 | 8 | 8 | 3 |
+| **0.90** | **12** | **9** | **9** | **3** |
+| 0.85 | 17 | 12 | 12 | 5 |
+| 0.80 | 25 | 16 | 14 | 11 |
+
+- **Restatements at 0.90 or more:**
+  - #241: a symmetric-kernel row-sum bound, the same as `TripleBoxCorrelation.quadratic_le_of_symmetric_row_cap` with the arguments reordered (1.00);
+  - three van der Corput and integration-by-parts lemmas copied from `TwistedPrimeSumGRH` into a kit, in a commit of 2026-12-01 (0.996, 0.953, 0.952);
+  - two from #186 (0.971, 0.938);
+  - #437 (0.965) and #280 (0.961);
+  - #433: `prime_prod_eq_iff_multiset_eq` (0.921), the same as main's `cyclic_det_eq_zero_iff_prime_multiset_eq` up to `sub_eq_zero` and a cast.
+- **The 3 that are not restatements** are generalisations of main's theorem:
+  - an `ℤ` version of an `ℕ` lemma (1.00);
+  - weighted Cauchy–Schwarz without main's `∑ w = 1` (0.961);
+  - a signed-shift Parseval identity for `k : ℤ` (0.959).
+
+  All three score above 0.95, so no threshold between 0.90 and 0.95 avoids them. Each needs one docstring sentence naming main's theorem, which is what a review asks for anyway.
+- None of the 12 theorems at 0.90 or more named main's theorem in its docstring. Below 0.90, #179's `trigPoly_parseval_of_continuous` names `GoldbachCircleToolkit.trigPoly_parseval`, and #249's `divisor_card_rpow` names `ArithmeticDivisorConstantsKit.divisor_card_le_rpow`. The escape accepts both forms.
+- **What stays a warning.** Between 0.80 and 0.90 there are 5 more restatements, among them #182's `ramanujanSum_coprime_eq_moebius` (0.869) and #179's Parseval (0.860). There are also 8 theorems that are not restatements, such as #433's Hölder bound (0.806). The review desk's #432 restatement scored 0.79 in its CI run; it is `private` in the merged module. These remain for the related-results check and the review.
+- **Mathlib is out of scope.** The corpus is main's toolkit only. A restatement of a Mathlib lemma, such as #437's `sum_fibre_cardFactors` (essentially `Finset.sum_comp`), is not seen.
+
 ## Run it yourself
 
 ```bash
@@ -136,6 +198,7 @@ Without paths, every toolkit `.lean` file that differs between the two checkouts
 
 - A flag means "read the two side by side", not "duplicate". A generalization, a corollary or a sharper constant scores high too. The reviewer decides, and the right answer is often to import the old result or to state the new one as its generalization.
 - A failed Lean attempt is no evidence of difference. Two definitions of the same count (#294's `zeroShiftCount` and `dyadicQuadDiag`) need a bijection, which no cheap tactic finds.
+- A specialisation of a general kit theorem is out of reach when it needs rewriting through other identities. #357's `finVariance_le_sum_sq_sub_const` is `weighted_unknown_shift_lower` with unit weights in ℝ, but it states the variance in centered form, while the general result uses the pairwise form. For #357's theorems the general ones rank 236th or lower. That stays with the reviewer's search by concept, or with the [derivation probe](DERIVATION_PROBE.md), where a reviewer's agent tries to prove the new theorem from a wider shortlist.
 - Neighbours come from the toolkit only. A restatement of a Mathlib lemma is out of reach, except through `exact? using`, which only runs on flagged pairs.
 - The gate loads `lemma_index.py` and `ci_pr_gate.py` from the base branch, so the pull request that adds this check shows no report itself.
 - The workflow has `contents: read` only, so the report goes to the job summary and the uploaded verdict, not to a PR comment. A comment would need `pull-requests: write`, which is the owner's call.
